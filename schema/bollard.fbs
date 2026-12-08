@@ -69,13 +69,23 @@ table SignedTx { tx: [ubyte] (nested_flatbuffer: "Tx"); sig: [ubyte]; auth_data:
 
 // ---------------------------------------------------------------- leader assertions
 
-table EpochStart  { height: uint32; entry_txid: string; }
+// Opens the epoch of Bitcoin block `height`. Directly follows the previous epoch's
+// Handoff, or, when that never came or its successor never ran, names the last epoch
+// in the log, which must be at least two blocks back.
+table EpochStart  {
+  height: uint32;
+  entry_txid: string;       // the winning entry; empty when the leader carried over
+  block_hash: string;       // Bitcoin block `height`
+  no_handoff_from: uint32;  // 0 = follows a handoff (or genesis)
+}
 table ClaimExpired { match_id: [ubyte]; }
 table LegIncluded { match_id: [ubyte]; leg: ubyte; txid: string; block_hash: string; block_height: uint64; }
 table ClaimVoid   { match_id: [ubyte]; reason: ubyte; }   // 1 = taker deadline, 2 = taker payment reorged out
 table LegMissed   { match_id: [ubyte]; leg: ubyte; }
 table MatchClosed { match_id: [ubyte]; }
-table Handoff     { reason: string; replaced: [ubyte]; }
+// Closes the leader's epoch and mints its reward. Names the next Bitcoin block and the
+// leader that block picked. Nothing may follow it but an EpochStart.
+table Handoff     { to: [ubyte]; block_hash: string; }
 // Asserted each block for an issuer whose stake fell under the hard floor: its
 // issuance and its whole stake pass to the other issuers of each asset.
 table Liquidated  { issuer: [ubyte]; }
@@ -85,7 +95,7 @@ union EntryBody { SignedTx, EpochStart, ClaimExpired, LegIncluded, ClaimVoid, Le
 table EntryContent {
   seq: uint64;
   prev: [ubyte];     // hash of the previous entry; 32 zero bytes for seq 1
-  height: uint32;    // Bitcoin height of the leader's epoch
+  height: uint32;    // Bitcoin height of the epoch the entry is in
   time: uint64;      // leader's clock, ms since the epoch; never decreases
   body: EntryBody;
   leader: [ubyte];   // 33-byte compressed secp256k1 key

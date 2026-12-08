@@ -131,8 +131,9 @@ pub struct Epoch {
     pub leader_key: Option<Vec<u8>>,
     pub leader_url: Option<String>,
     pub entry_txid: Option<String>,
-    #[serde(serialize_with = "hex_bytes")]
-    pub checkpoint_tip: Vec<u8>,
+    /// What the winning entry anchored; null when the block had no entries.
+    #[serde(serialize_with = "hex_opt")]
+    pub anchor: Option<Vec<u8>>,
     pub first_seq: Option<i64>,
     pub last_seq: Option<i64>,
 }
@@ -146,10 +147,9 @@ pub struct LotteryEntry {
     pub ip: String,
     pub port: i32,
     #[serde(serialize_with = "hex_bytes")]
-    pub tip: Vec<u8>,
+    pub anchor: Vec<u8>,
     pub fee_sats: i64,
     pub rank: Option<i32>,
-    pub valid: Option<bool>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -159,8 +159,13 @@ pub struct LogRow {
     pub bytes: Vec<u8>,
 }
 
-/// The newest log entry, or None at genesis.
-pub async fn head<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> Result<Option<(u64, [u8; 32], u64)>> {
-    let row: Option<(i64, Vec<u8>, i64)> = sqlx::query_as("select seq, hash, ts from log order by seq desc limit 1").fetch_optional(ex).await?;
-    Ok(row.map(|(s, h, t)| (s as u64, h.try_into().unwrap_or([0u8; 32]), t as u64)))
+/// The newest log entry's bytes, or None at genesis.
+pub async fn newest_entry<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> Result<Option<Vec<u8>>> {
+    Ok(sqlx::query_scalar("select bytes from log order by seq desc limit 1").fetch_optional(ex).await?)
+}
+
+/// The newest entry that opened or closed an epoch: what a lottery entry anchors.
+pub async fn newest_boundary<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> Result<Option<[u8; 32]>> {
+    let h: Option<Vec<u8>> = sqlx::query_scalar("select hash from log where block_height is not null order by seq desc limit 1").fetch_optional(ex).await?;
+    Ok(h.and_then(|h| h.try_into().ok()))
 }

@@ -1,9 +1,9 @@
 use crate::chain;
 use crate::db;
-use crate::node::Node;
+use crate::node::{Fault, LogMsg, Node};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -13,7 +13,10 @@ use futures::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::CorsLayer;
 
@@ -40,6 +43,8 @@ pub fn router(node: Arc<Node>) -> Router {
         .route("/log/range", get(log_range))
         .route("/log/seq/{seq}", get(log_by_seq))
         .route("/log/{hash}", get(log_by_hash))
+        .route("/log/offer", post(offer))
+        .route("/equivocations", get(equivocations))
         .route("/entries", get(entries))
         .route("/epochs", get(epochs))
         .route("/events", get(events_stream))
@@ -59,9 +64,45 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
     }
 }
 
+/// Which status an error deserves: 4xx means fix the request, 502/503 means try again later.
+fn error_status(e: &anyhow::Error) -> StatusCode {
+    for cause in e.chain() {
+        if let Some(f) = cause.downcast_ref::<Fault>() {
+            return match f {
+                Fault::Unavailable(_) | Fault::Handover => StatusCode::SERVICE_UNAVAILABLE,
+                Fault::Upstream(_) => StatusCode::BAD_GATEWAY,
+                Fault::Leader { status, .. } => StatusCode::from_u16(*status).ok().filter(|s| s.is_client_error() || s.is_server_error()).unwrap_or(StatusCode::BAD_GATEWAY),
+            };
+        }
+        if let Some(db) = cause.downcast_ref::<sqlx::Error>() {
+            return match db {
+                sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::WorkerCrashed | sqlx::Error::Io(_) | sqlx::Error::Tls(_) => StatusCode::SERVICE_UNAVAILABLE,
+                // Postgres classes 08 (connection), 53 (out of disk, memory or connections), 57 (shutting down).
+                sqlx::Error::Database(d) if d.code().is_some_and(|c| ["08", "53", "57"].iter().any(|p| c.starts_with(p))) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+        }
+        if cause.is::<reqwest::Error>() {
+            return StatusCode::BAD_GATEWAY;
+        }
+    }
+    StatusCode::BAD_REQUEST
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (StatusCode::BAD_REQUEST, Json(json!({"error": self.0.to_string()}))).into_response()
+        let status = error_status(&self.0);
+        let message = if self.0.chain().any(|c| c.is::<sqlx::Error>()) {
+            tracing::error!("database: {:#}", self.0);
+            if status == StatusCode::SERVICE_UNAVAILABLE { "the node's database is unavailable; try again shortly".to_string() } else { "database error".to_string() }
+        } else {
+            self.0.to_string()
+        };
+        let mut res = (status, Json(json!({"error": message}))).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        }
+        res
     }
 }
 
@@ -88,6 +129,7 @@ async fn status(State(n): S) -> ApiResult {
         "role": n.role().await,
         "node": { "pubkey": hex::encode(n.kp.pubkey()), "key_hash": hex::encode(n.my_key_hash()), "up_since": n.started },
         "head": { "seq": seq, "hash": hex::encode(hash), "time": time },
+        "final_seq": n.final_seq.load(Ordering::SeqCst),
         "epoch": n.epoch(),
         "bitcoin": btc.map(|(h, hash)| json!({"height": h, "hash": hash})),
         "genesis_height": n.cfg.genesis_height,
@@ -235,10 +277,21 @@ struct KeyReg {
     pubkey: String,
 }
 
+/// Requests between nodes carry `local=true`: answer from this node only, never ask onward.
+#[derive(Deserialize)]
+struct KeyQuery {
+    #[serde(default)]
+    local: bool,
+}
+
+const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Remember which passkey credential belongs to which account, so a new
 /// device can sign in by credential id. Anyone can register; the key must be a
 /// valid P-256 point and the first registration of a credential id wins.
-async fn register_key(State(n): S, Json(k): Json<KeyReg>) -> ApiResult {
+/// The registration is passed on to the leader and the genesis leader, where
+/// other nodes look for it.
+async fn register_key(State(n): S, Query(q): Query<KeyQuery>, Json(k): Json<KeyReg>) -> ApiResult {
     let pk = hex::decode(&k.pubkey)?;
     if pk.len() != 65 || !crate::crypto::valid_account(&pk) {
         return Err(anyhow::anyhow!("pubkey must be a 65-byte P-256 key").into());
@@ -248,15 +301,62 @@ async fn register_key(State(n): S, Json(k): Json<KeyReg>) -> ApiResult {
     }
     sqlx::query("insert into passkeys (cred_id, pubkey, created) values ($1, $2, $3) on conflict do nothing").bind(&k.cred_id).bind(&pk).bind(crate::node::now_ms() as i64).execute(&n.db).await?;
     let stored: (Vec<u8>,) = sqlx::query_as("select pubkey from passkeys where cred_id = $1").bind(&k.cred_id).fetch_one(&n.db).await?;
-    Ok(Json(json!({"cred_id": k.cred_id, "pubkey": hex::encode(stored.0)})))
+    let reply = json!({"cred_id": k.cred_id, "pubkey": hex::encode(stored.0)});
+    if !q.local {
+        for peer in n.key_peers().await {
+            let (http, reg) = (n.http.clone(), reply.clone());
+            tokio::spawn(async move {
+                for wait in [2, 10, 0] {
+                    match http.post(format!("{peer}/keys?local=true")).timeout(PEER_TIMEOUT).json(&reg).send().await.and_then(|r| r.error_for_status()) {
+                        Ok(_) => return,
+                        Err(e) => tracing::warn!("sharing a passkey with {peer}: {e}"),
+                    }
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+            });
+        }
+    }
+    Ok(Json(reply))
 }
 
-async fn lookup_key(State(n): S, Path(cred): Path<String>) -> Result<Response, ApiError> {
+/// Find a passkey's account, here or on the nodes registrations are shared with.
+/// A peer's answer is passed on but not stored: the wallet checks the key against
+/// the passkey's own signature, so a wrong answer fails sign-in and nothing more.
+async fn lookup_key(State(n): S, Path(cred): Path<String>, Query(q): Query<KeyQuery>) -> Result<Response, ApiError> {
     let row: Option<(Vec<u8>,)> = sqlx::query_as("select pubkey from passkeys where cred_id = $1").bind(&cred).fetch_optional(&n.db).await?;
-    Ok(match row {
-        Some((pk,)) => Json(json!({"cred_id": cred, "pubkey": hex::encode(pk)})).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"error": "unknown passkey"}))).into_response(),
-    })
+    if let Some((pk,)) = row {
+        return Ok(Json(json!({"cred_id": cred, "pubkey": hex::encode(pk)})).into_response());
+    }
+    let mut unreachable = false;
+    if !q.local && cred.len() <= 512 && cred.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        for peer in n.key_peers().await {
+            match ask_peer_for_key(&n, &peer, &cred).await {
+                Ok(Some(pubkey)) => return Ok(Json(json!({"cred_id": cred, "pubkey": pubkey})).into_response()),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("looking up a passkey at {peer}: {e}");
+                    unreachable = true;
+                }
+            }
+        }
+    }
+    if unreachable {
+        // Not the same as "unknown": the account may well exist on the node we could not ask.
+        return Err(Fault::Unavailable("could not check every node for this passkey; try again shortly".into()).into());
+    }
+    Ok((StatusCode::NOT_FOUND, Json(json!({"error": "unknown passkey"}))).into_response())
+}
+
+async fn ask_peer_for_key(n: &Node, peer: &str, cred: &str) -> anyhow::Result<Option<String>> {
+    let res = n.http.get(format!("{peer}/keys/{cred}?local=true")).timeout(PEER_TIMEOUT).send().await?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let v: Value = res.error_for_status()?.json().await?;
+    let pubkey = v.get("pubkey").and_then(|p| p.as_str()).unwrap_or("");
+    let pk = hex::decode(pubkey)?;
+    anyhow::ensure!(pk.len() == 65 && crate::crypto::valid_account(&pk), "peer returned a bad key");
+    Ok(Some(pubkey.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -336,15 +436,16 @@ async fn find_payment(State(n): S, Query(q): Query<FindQuery>) -> ApiResult {
     if asset.chain == "blrd" {
         return Ok(Json(json!({"txid": null, "ledger": true})));
     }
-    let txid = n.chains.find_payment(asset, &to, amount as u64, m.claimed_ts as u64).await?;
+    let txid = n.chains.find_payment(asset, &to, amount as u64, m.claimed_ts as u64).await.map_err(|e| Fault::Upstream(format!("could not search the chain: {e}")))?;
     Ok(Json(json!({"txid": txid, "reported": false})))
 }
 
-fn entry_json(bytes: &[u8]) -> Value {
+fn entry_json(n: &Node, bytes: &[u8]) -> Value {
     match crate::fbio::parse_entry(bytes) {
         Ok(e) => {
             let mut v = json!(e);
             v["kind"] = json!(e.kind());
+            v["final"] = json!(e.seq <= n.final_seq.load(Ordering::SeqCst));
             v["bytes"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
             v
         }
@@ -355,7 +456,7 @@ fn entry_json(bytes: &[u8]) -> Value {
 async fn log_by_seq(State(n): S, Path(seq): Path<i64>) -> Result<Response, ApiError> {
     let row: Option<(Vec<u8>,)> = sqlx::query_as("select bytes from log where seq = $1").bind(seq).fetch_optional(&n.db).await?;
     Ok(match row {
-        Some((b,)) => Json(entry_json(&b)).into_response(),
+        Some((b,)) => Json(entry_json(&n, &b)).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"error": "no such entry"}))).into_response(),
     })
 }
@@ -364,7 +465,7 @@ async fn log_by_hash(State(n): S, Path(hash): Path<String>) -> Result<Response, 
     let h = hex::decode(&hash)?;
     let row: Option<(Vec<u8>,)> = sqlx::query_as("select bytes from log where hash = $1").bind(&h).fetch_optional(&n.db).await?;
     Ok(match row {
-        Some((b,)) => Json(entry_json(&b)).into_response(),
+        Some((b,)) => Json(entry_json(&n, &b)).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"error": "no such entry"}))).into_response(),
     })
 }
@@ -383,6 +484,27 @@ async fn log_range(State(n): S, Query(q): Query<RangeQuery>) -> ApiResult {
         .iter()
         .map(|r| json!({"seq": r.seq, "hash": hex::encode(&r.hash), "bytes": base64::engine::general_purpose::STANDARD.encode(&r.bytes)}))
         .collect::<Vec<_>>())))
+}
+
+#[derive(Deserialize)]
+struct Offer {
+    entries: Vec<String>,
+}
+
+/// Another node thinks we are missing part of the log or are on the wrong branch. The
+/// entries carry their own proof, so it does not matter who sends them.
+async fn offer(State(n): S, Json(o): Json<Offer>) -> ApiResult {
+    if o.entries.len() > crate::node::MAX_OFFER {
+        return Err(anyhow::anyhow!("at most {} entries", crate::node::MAX_OFFER).into());
+    }
+    let entries = o.entries.iter().map(|e| crate::fbio::parse_entry(&base64::engine::general_purpose::STANDARD.decode(e)?)).collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Json(json!({"adopted": n.consider(entries, false).await?})))
+}
+
+/// Leaders caught signing two entries in the same place, with both as proof.
+async fn equivocations(State(n): S) -> ApiResult {
+    let rows: Vec<(Vec<u8>, i32, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as("select leader, height, a, b, seen from equivocations order by height desc limit 200").fetch_all(&n.db).await?;
+    Ok(Json(json!(rows.iter().map(|(l, h, a, b, seen)| json!({"leader": hex::encode(l), "height": h, "seen": seen, "entries": [entry_json(&n, a), entry_json(&n, b)]})).collect::<Vec<_>>())))
 }
 
 async fn entries(State(n): S) -> ApiResult {
@@ -406,18 +528,32 @@ async fn log_stream(State(n): S, Query(q): Query<FromQuery>, headers: axum::http
     let last_id = headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
     let from = last_id.map(|l| l + 1).or(q.from).unwrap_or(1).max(1);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
-    let node = n.clone();
-    tokio::spawn(async move {
-        let mut live = node.log_tx.subscribe();
-        let mut next = from;
+    tokio::spawn(stream_log(n.db.clone(), n.log_tx.subscribe(), from, tx));
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+}
+
+fn log_event(seq: i64, bytes: &[u8]) -> Result<Event, Infallible> {
+    Ok(Event::default().id(seq.to_string()).data(base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+/// Send every entry from `next` on, in order and without gaps: from Postgres until
+/// caught up, then live. Whenever the live feed skips ahead, go back to Postgres.
+/// Returning ends the stream; the client reconnects and resumes where it was.
+async fn stream_log(db: sqlx::PgPool, mut live: broadcast::Receiver<Arc<LogMsg>>, mut next: i64, tx: mpsc::Sender<Result<Event, Infallible>>) {
+    loop {
         loop {
-            let rows = sqlx::query_as::<_, db::LogRow>("select seq, hash, bytes from log where seq >= $1 order by seq limit 500").bind(next).fetch_all(&node.db).await.unwrap_or_default();
+            let rows = match sqlx::query_as::<_, db::LogRow>("select seq, hash, bytes from log where seq >= $1 order by seq limit 500").bind(next).fetch_all(&db).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!("log stream: {e}");
+                    return;
+                }
+            };
             if rows.is_empty() {
                 break;
             }
             for r in rows {
-                let ev = Event::default().id(r.seq.to_string()).data(base64::engine::general_purpose::STANDARD.encode(&r.bytes));
-                if tx.send(Ok(ev)).await.is_err() {
+                if tx.send(log_event(r.seq, &r.bytes)).await.is_err() {
                     return;
                 }
                 next = r.seq + 1;
@@ -425,22 +561,19 @@ async fn log_stream(State(n): S, Query(q): Query<FromQuery>, headers: axum::http
         }
         loop {
             match live.recv().await {
-                Ok(m) => {
-                    if (m.seq as i64) < next {
-                        continue;
-                    }
-                    let ev = Event::default().id(m.seq.to_string()).data(base64::engine::general_purpose::STANDARD.encode(&m.bytes));
-                    if tx.send(Ok(ev)).await.is_err() {
+                Ok(m) if m.seq == 0 => return, // rolled back: what we sent may be gone
+                Ok(m) if (m.seq as i64) < next => {}
+                Ok(m) if m.seq as i64 == next => {
+                    if tx.send(log_event(next, &m.bytes)).await.is_err() {
                         return;
                     }
-                    next = m.seq as i64 + 1;
+                    next += 1;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => return,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                Err(broadcast::error::RecvError::Closed) => return,
             }
         }
-    });
-    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+    }
 }
 
 /// Human-readable events (orders, claims, settlement, epochs) as JSON.
@@ -473,5 +606,58 @@ async fn submit_tx(State(n): S, headers: axum::http::HeaderMap, body: Bytes) -> 
     } else {
         body.to_vec()
     };
-    Ok(Json(n.submit_tx(&bytes).await?))
+    Ok(Json(n.submit_tx(&bytes, headers.contains_key("x-bollard-forwarded")).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_say_whether_to_retry() {
+        let status = |e: anyhow::Error| error_status(&e).as_u16();
+        assert_eq!(status(anyhow::anyhow!("bad nonce: expected 1, got 0")), 400);
+        assert_eq!(status(Fault::Unavailable("not the leader".into()).into()), 503);
+        assert_eq!(status(Fault::Upstream("chain".into()).into()), 502);
+        assert_eq!(status(Fault::Leader { status: 400, message: "bad nonce".into() }.into()), 400);
+        assert_eq!(status(Fault::Leader { status: 503, message: "busy".into() }.into()), 503);
+        assert_eq!(status(Fault::Leader { status: 302, message: "odd".into() }.into()), 502);
+        assert_eq!(status(sqlx::Error::PoolTimedOut.into()), 503);
+        assert_eq!(status(anyhow::Error::from(sqlx::Error::PoolTimedOut).context("reading")), 503);
+        assert_eq!(status(sqlx::Error::RowNotFound.into()), 500);
+    }
+
+    /// A reader that falls far behind the live feed, which also arrives out of order, still
+    /// gets every entry once. Needs an empty database:
+    /// TEST_DATABASE_URL=postgres://localhost/scratch cargo test -- --ignored slow_reader
+    #[tokio::test]
+    #[ignore]
+    async fn slow_reader_misses_nothing() {
+        let db = db::connect(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL")).await.unwrap();
+        let (live, rx) = broadcast::channel(4);
+        let (tx, mut out) = mpsc::channel(1);
+        let streamer = tokio::spawn(stream_log(db.clone(), rx, 1, tx));
+        const N: i64 = 1200;
+        for pair in 0..N / 2 {
+            let seqs = [pair * 2 + 1, pair * 2 + 2];
+            for seq in seqs {
+                let hash = crate::crypto::sha256(&seq.to_le_bytes()).to_vec();
+                sqlx::query("insert into log (seq, hash, prev, height, ts, kind, leader, bytes) values ($1, $2, '', 0, 0, '', '', $3)").bind(seq).bind(hash).bind(seq.to_string().into_bytes()).execute(&db).await.unwrap();
+            }
+            for seq in seqs.into_iter().rev() {
+                let _ = live.send(Arc::new(LogMsg { seq: seq as u64, hash: [0; 32], bytes: seq.to_string().into_bytes() }));
+            }
+            // Read now and then, so the stream goes live, lags, and recovers many times over.
+            if pair % 50 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let mut got = 0;
+        while got < N {
+            let ev = tokio::time::timeout(Duration::from_secs(5), out.recv()).await.expect("stalled").expect("ended").unwrap();
+            got += 1;
+            assert_eq!(format!("{ev:?}"), format!("{:?}", log_event(got, got.to_string().as_bytes()).unwrap()));
+        }
+        streamer.abort();
+    }
 }

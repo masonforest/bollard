@@ -73,10 +73,12 @@ $('g-create').onclick = async () => {
 $('g-signin').onclick = async () => {
   $('g-error').textContent = '';
   try {
-    const id = await signInPasskey();
-    const r = await fetch(`${api}/keys/${encodeURIComponent(id)}`);
-    if (!r.ok) throw new Error('That passkey is not registered here. Create an account instead.');
-    setKey({ id, pubkey: (await r.json()).pubkey });
+    setKey(await signInPasskey(null, async (id) => {
+      const r = await fetch(`${api}/keys/${encodeURIComponent(id)}`);
+      if (r.status === 404) throw new Error('That passkey is not registered. Create an account instead.');
+      if (!r.ok) throw new Error('Could not look up that passkey right now. Try again shortly.');
+      return (await r.json()).pubkey;
+    }));
   } catch (e) { authError(e); }
 };
 function ensureKey() { if (!key) throw new Error('Sign in first.'); return key; }
@@ -389,7 +391,9 @@ function logLine(ev) {
   if (ev.event === 'Entry') text = `#${ev.seq} ${ev.kind}`;
   else if (ev.event === 'OrderPlaced') text = `order ${short(ev.order)} ${ev.side ? 'sell' : 'buy'} ${ev.market} qty ${ev.quantity} @ ${ev.price}`;
   else if (ev.event === 'Claimed') text = `claim ${short(ev.match)} on ${short(ev.order)} qty ${ev.quantity}`;
-  else if (ev.event === 'EpochStart') text = `epoch ${ev.height} led by ${short(ev.leader, 12)}, reward ${ev.reward} rill`;
+  else if (ev.event === 'EpochStart') text = `epoch ${ev.height} led by ${short(ev.leader, 12)}`;
+  else if (ev.event === 'Handoff') text = `epoch ${ev.height} closed, reward ${ev.reward} rill, next leader ${short(ev.to, 12)}`;
+  else if (ev.event === 'Final') text = `final up to entry ${ev.seq}`;
   else text = ev.event + ' ' + Object.entries(ev).filter(([k]) => k !== 'event').map(([k, v]) => `${k}=${typeof v === 'string' ? short(v, 14) : v}`).join(' ');
   li.innerHTML = `<span class="muted mono">${t}</span> &nbsp; ${text}`;
   const log = $('log'); log.prepend(li); while (log.children.length > 60) log.lastChild.remove();

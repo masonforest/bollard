@@ -101,13 +101,13 @@ pub struct ParsedTx {
 #[serde(tag = "kind")]
 pub enum Body {
     Tx(ParsedTx),
-    EpochStart { height: u32, entry_txid: String },
+    EpochStart { height: u32, entry_txid: String, block_hash: String, no_handoff_from: u32 },
     ClaimExpired { #[serde(serialize_with = "hex_bytes")] match_id: [u8; 32] },
     LegIncluded { #[serde(serialize_with = "hex_bytes")] match_id: [u8; 32], leg: u8, txid: String, block_hash: String, block_height: u64 },
     ClaimVoid { #[serde(serialize_with = "hex_bytes")] match_id: [u8; 32], reason: u8 },
     LegMissed { #[serde(serialize_with = "hex_bytes")] match_id: [u8; 32], leg: u8 },
     MatchClosed { #[serde(serialize_with = "hex_bytes")] match_id: [u8; 32] },
-    Handoff { reason: String, #[serde(serialize_with = "hex_bytes")] replaced: Vec<u8> },
+    Handoff { #[serde(serialize_with = "hex_bytes")] to: Vec<u8>, block_hash: String },
     Liquidated { #[serde(serialize_with = "hex_bytes")] issuer: Vec<u8> },
 }
 
@@ -130,6 +130,15 @@ pub struct ParsedEntry {
 }
 
 impl ParsedEntry {
+    /// The Bitcoin block this entry depends on, if it opens or closes an epoch.
+    pub fn bitcoin_block(&self) -> Option<(u32, &str)> {
+        match &self.body {
+            Body::EpochStart { height, block_hash, .. } => Some((*height, block_hash)),
+            Body::Handoff { block_hash, .. } => Some((self.height + 1, block_hash)),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match &self.body {
             Body::Tx(t) => match t.body {
@@ -272,6 +281,18 @@ pub fn sign_tx(tx_bytes: &[u8], kp: &Keypair) -> Vec<u8> {
     b.finished_data().to_vec()
 }
 
+/// A sequenced transaction as its sender submitted it, to submit it again.
+pub fn signed_tx_bytes(t: &ParsedTx) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::with_capacity(t.tx_bytes.len() + 512);
+    let tx = b.create_vector(&t.tx_bytes);
+    let sig = b.create_vector(&t.sig);
+    let auth_data = (!t.auth_data.is_empty()).then(|| b.create_vector(&t.auth_data));
+    let client_data = (!t.client_data.is_empty()).then(|| b.create_vector(&t.client_data));
+    let st = fb::SignedTx::create(&mut b, &fb::SignedTxArgs { tx: Some(tx), sig: Some(sig), auth_data, client_data });
+    b.finish(st, None);
+    b.finished_data().to_vec()
+}
+
 fn parse_tx_body(tx: &fb::Tx) -> Result<TxBody> {
     Ok(match tx.body_type() {
         fb::TxBody::Transfer => {
@@ -380,9 +401,11 @@ pub fn build_entry_content(seq: u64, prev: &[u8; 32], height: u32, time: u64, le
             let cd = if t.client_data.is_empty() { None } else { Some(b.create_vector(&t.client_data)) };
             (fb::EntryBody::SignedTx, fb::SignedTx::create(&mut b, &fb::SignedTxArgs { tx: Some(tx), sig: Some(sig), auth_data: ad, client_data: cd }).as_union_value())
         }
-        Body::EpochStart { height, entry_txid } => {
+        Body::EpochStart { height, entry_txid, block_hash, no_handoff_from } => {
             let t = b.create_string(entry_txid);
-            (fb::EntryBody::EpochStart, fb::EpochStart::create(&mut b, &fb::EpochStartArgs { height: *height, entry_txid: Some(t) }).as_union_value())
+            let bh = b.create_string(block_hash);
+            let args = fb::EpochStartArgs { height: *height, entry_txid: Some(t), block_hash: Some(bh), no_handoff_from: *no_handoff_from };
+            (fb::EntryBody::EpochStart, fb::EpochStart::create(&mut b, &args).as_union_value())
         }
         Body::ClaimExpired { match_id } => {
             let m = b.create_vector(match_id);
@@ -407,10 +430,10 @@ pub fn build_entry_content(seq: u64, prev: &[u8; 32], height: u32, time: u64, le
             let m = b.create_vector(match_id);
             (fb::EntryBody::MatchClosed, fb::MatchClosed::create(&mut b, &fb::MatchClosedArgs { match_id: Some(m) }).as_union_value())
         }
-        Body::Handoff { reason, replaced } => {
-            let r = b.create_string(reason);
-            let rp = b.create_vector(replaced);
-            (fb::EntryBody::Handoff, fb::Handoff::create(&mut b, &fb::HandoffArgs { reason: Some(r), replaced: Some(rp) }).as_union_value())
+        Body::Handoff { to, block_hash } => {
+            let t = b.create_vector(to);
+            let bh = b.create_string(block_hash);
+            (fb::EntryBody::Handoff, fb::Handoff::create(&mut b, &fb::HandoffArgs { to: Some(t), block_hash: Some(bh) }).as_union_value())
         }
         Body::Liquidated { issuer } => {
             let i = b.create_vector(issuer);
@@ -452,7 +475,12 @@ pub fn parse_entry(buf: &[u8]) -> Result<ParsedEntry> {
         }
         fb::EntryBody::EpochStart => {
             let t = c.body_as_epoch_start().ok_or_else(|| anyhow!("bad EpochStart"))?;
-            Body::EpochStart { height: t.height(), entry_txid: t.entry_txid().unwrap_or("").to_string() }
+            Body::EpochStart {
+                height: t.height(),
+                entry_txid: t.entry_txid().unwrap_or("").to_string(),
+                block_hash: t.block_hash().unwrap_or("").to_string(),
+                no_handoff_from: t.no_handoff_from(),
+            }
         }
         fb::EntryBody::ClaimExpired => {
             let t = c.body_as_claim_expired().ok_or_else(|| anyhow!("bad ClaimExpired"))?;
@@ -482,7 +510,7 @@ pub fn parse_entry(buf: &[u8]) -> Result<ParsedEntry> {
         }
         fb::EntryBody::Handoff => {
             let t = c.body_as_handoff().ok_or_else(|| anyhow!("bad Handoff"))?;
-            Body::Handoff { reason: t.reason().unwrap_or("").to_string(), replaced: bytes(t.replaced()).to_vec() }
+            Body::Handoff { to: bytes(t.to()).to_vec(), block_hash: t.block_hash().unwrap_or("").to_string() }
         }
         fb::EntryBody::Liquidated => {
             let t = c.body_as_liquidated().ok_or_else(|| anyhow!("bad Liquidated"))?;

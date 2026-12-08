@@ -4,6 +4,7 @@ mod bitcoin_watch;
 mod chain;
 mod client;
 mod config;
+mod consensus;
 mod crypto;
 mod db;
 mod enter;
@@ -29,7 +30,7 @@ enum Cmd {
     Run(config::RunArgs),
     /// Generate a key. The same key is a node key, a Bollard account and a Bitcoin address.
     Keygen,
-    /// Broadcast a lottery entry on Bitcoin carrying this node's address and log tip.
+    /// Broadcast a lottery entry on Bitcoin carrying this node's address and an anchor for the log.
     Enter(enter::EnterArgs),
     /// Build, sign and submit a transaction to a node.
     Tx(client::TxArgs),

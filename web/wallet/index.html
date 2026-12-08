@@ -253,8 +253,7 @@ const actions = {
     await refresh();
   }),
   signin: () => run(async () => {
-    const id = await signInPasskey(stored('bollard.passkey')?.id);
-    const key = stored('bollard.passkey')?.id === id ? stored('bollard.passkey') : { id, pubkey: (await j(`/keys/${id}`)).pubkey };
+    const key = await signInPasskey(stored('bollard.passkey'), async (id) => (await j(`/keys/${id}`)).pubkey);
     store('bollard.passkey', key); state.key = key;
     await refresh();
   }),

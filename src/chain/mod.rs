@@ -7,7 +7,9 @@ pub mod evm;
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 
-pub const GRACE_BLOCKS: u32 = 2;
+/// A leader that goes silent can keep the log shut for its own block and the next, so a
+/// delivery made on time must still count in the block after those.
+pub const GRACE_BLOCKS: u32 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AssetInfo {
@@ -208,6 +210,9 @@ mod tests {
         let e0 = receive_address(XPUB, "eth", 0).unwrap();
         let e1 = receive_address(XPUB, "eth", 1).unwrap();
         assert!(e0.starts_with("0x") && e0.len() == 42 && e0 != e1);
-        assert_eq!(receive_address("bc1qplain", "btc", 7).unwrap(), "bc1qplain");
+        // A plain address is used as it is; one that does not parse is refused.
+        let plain = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        assert_eq!(receive_address(plain, "btc", 7).unwrap(), plain);
+        assert!(receive_address("bc1qplain", "btc", 7).is_err());
     }
 }

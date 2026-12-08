@@ -20,6 +20,13 @@ pub const PRICE_SCALE: u128 = 100_000_000;
 pub const TRANSFER_FEE: u64 = 0;
 pub const MATCH_FEE: u64 = 100_000; // 0.001 BLRD, taken from an exercised issuer's bond
 pub const CLAIM_WINDOW_MS: u64 = 180_000;
+
+/// When an unpaid claim lapses, in leader time. The window starts over with each epoch, so
+/// a claimant who paid while no leader was sequencing still gets to report the payment.
+pub async fn claim_expires(c: &mut PgConnection, claimed_ts: i64, seq: i64) -> Result<u64> {
+    let opened: Option<i64> = sqlx::query_scalar("select ts from log where kind = 'EpochStart' and seq <= $1 order by seq desc limit 1").bind(seq).fetch_optional(c).await?;
+    Ok(claimed_ts.max(opened.unwrap_or(0)) as u64 + CLAIM_WINDOW_MS)
+}
 /// Blocks between asking to unstake and getting the BLRD back; the stake stays slashable meanwhile.
 pub const UNSTAKE_DELAY: u32 = 144;
 /// The oracle: trade-weighted average prices from the ledger's own books.
@@ -596,22 +603,17 @@ pub async fn apply(c: &mut PgConnection, e: &ParsedEntry) -> Result<Vec<Value>> 
         events.push(ev("OrderExpired", json!({"order": hex::encode(&id), "market": o.market})));
     }
     match &e.body {
-        Body::EpochStart { height, entry_txid } => {
-            let reward = subsidy(*height);
-            if reward > 0 {
-                credit(c, &e.leader, i(reward)?).await?;
-            }
-            sqlx::query("insert into epochs (height, leader_key_hash, leader_key, entry_txid, checkpoint_tip, first_seq) values ($1, $2, $3, nullif($4, ''), $5, $6) on conflict (height) do update set leader_key = excluded.leader_key, first_seq = coalesce(epochs.first_seq, excluded.first_seq)")
-                .bind(*height as i32)
-                .bind(crate::crypto::hash160(&e.leader).to_vec())
-                .bind(e.leader.to_vec())
-                .bind(entry_txid)
-                .bind(e.prev.to_vec())
-                .bind(seq as i64)
-                .execute(&mut *c)
-                .await?;
-            sqlx::query("update epochs set last_seq = $2 where height < $1 and last_seq is null and first_seq is not null").bind(*height as i32).bind(seq as i64 - 1).execute(&mut *c).await?;
-            events.push(ev("EpochStart", json!({"height": height, "leader": hex::encode(e.leader), "reward": reward})));
+        Body::EpochStart { height, no_handoff_from, .. } => {
+            sqlx::query("update epochs set leader_key = $2, first_seq = $3 where height = $1").bind(*height as i32).bind(e.leader.to_vec()).bind(seq as i64).execute(&mut *c).await?;
+            events.push(ev("EpochStart", json!({"height": height, "leader": hex::encode(e.leader), "no_handoff_from": no_handoff_from})));
+        }
+
+        // Closing an epoch properly is what earns its reward.
+        Body::Handoff { to, .. } => {
+            let reward = subsidy(e.height);
+            credit(c, &e.leader, i(reward)?).await?;
+            sqlx::query("update epochs set last_seq = $2 where height = $1").bind(e.height as i32).bind(seq as i64).execute(&mut *c).await?;
+            events.push(ev("Handoff", json!({"height": e.height, "leader": hex::encode(e.leader), "to": hex::encode(to), "reward": reward})));
         }
 
         Body::Tx(tx) => {
@@ -1100,7 +1102,7 @@ pub async fn apply(c: &mut PgConnection, e: &ParsedEntry) -> Result<Vec<Value>> 
             if m.status != "open" || m.kind != "deposit" || m.taker_txid.is_some() {
                 bail!("claim cannot expire");
             }
-            if e.time < m.claimed_ts as u64 + CLAIM_WINDOW_MS {
+            if e.time < claim_expires(&mut *c, m.claimed_ts, seq as i64).await? {
                 bail!("claim window has not passed");
             }
             restore_to_order(c, &m).await?;
@@ -1321,10 +1323,6 @@ pub async fn apply(c: &mut PgConnection, e: &ParsedEntry) -> Result<Vec<Value>> 
                 ledger::set_issued(c, issuer, &asset, si - (outstanding - left)).await?;
             }
             events.push(ev("Liquidated", json!({"issuer": hex::encode(issuer), "moved": moved, "price_blrd": p_blrd as i64})));
-        }
-
-        Body::Handoff { reason, replaced } => {
-            events.push(ev("Handoff", json!({"reason": reason, "replaced": hex::encode(replaced), "leader": hex::encode(e.leader)})));
         }
     }
     Ok(events)

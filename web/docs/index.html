@@ -21,7 +21,7 @@
   <p class="lead">A cross-chain exchange where balances are bonded promises, finalized on Bitcoin.</p>
 
   <p>Makers stake BLRD and issue options on coins they hold; one stake backs everything a maker issues. Holders send, receive and trade those options instantly and for free, in whatever currency they choose, and exercise them to take the real coin out. If a maker fails to deliver, a share of its stake goes to the holder, and anyone may deliver in its place. Nothing is wrapped and nobody holds custody.</p>
-  <p>One leader at a time sequences everything in milliseconds. Bitcoin picks the leader: every block runs a fee-weighted lottery over entries written to Bitcoin itself, and each winning entry commits to the log, which is how the log is finalized.</p>
+  <p>One leader at a time sequences everything in milliseconds. Bitcoin picks the leader: every block runs a fee-weighted lottery over entries written to Bitcoin itself, and each leader hands off to the next in the log. Winning entries also name the log they hold, which makes an epoch final, normally two blocks after it began.</p>
 
   <div class="links">
     <a href="/"><b>App</b><span>A wallet: create a passkey, deposit, send in any currency, withdraw. Pro mode has the book and charts.</span></a>
@@ -36,7 +36,7 @@ bollard keygen
 DATABASE_URL=postgres://localhost/bollard BOLLARD_KEY=&lt;secret&gt; \
 GENESIS_HEIGHT=971258 GENESIS_LEADER=03cfeb15b164bb076e2665b761e375f4728041573b89029df29ce114e34ee02ffb \
 GENESIS_LEADER_URL=http://45.77.101.95 bollard run</code></pre>
-  <p>A node follows the leader by default. To stand for leader, send a little bitcoin to the node's address and run <code>bollard enter --fee &lt;sats&gt;</code>. The fee is the entry's weight in the draw.</p>
+  <p>A node follows the leader by default. To stand for leader, send a little bitcoin to the node's address and run <code>bollard enter --fee &lt;sats&gt;</code>. The fee is the entry's weight in the draw, and the reward is minted when your node hands off to the next leader.</p>
 
   <h2>Make a market</h2>
   <pre><code># stake 10 BLRD; one pool backs everything you issue

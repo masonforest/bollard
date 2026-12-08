@@ -14,7 +14,8 @@ pub struct Payload {
     pub key_hash: [u8; 20],
     pub ip: IpAddr,
     pub port: u16,
-    pub tip: [u8; 32],
+    /// Hash of a log entry the entrant vouches for; zeros for none.
+    pub anchor: [u8; 32],
 }
 
 impl Payload {
@@ -29,7 +30,7 @@ impl Payload {
         };
         out[25..41].copy_from_slice(&v6.octets());
         out[41..43].copy_from_slice(&self.port.to_be_bytes());
-        out[43..75].copy_from_slice(&self.tip);
+        out[43..75].copy_from_slice(&self.anchor);
         out
     }
 
@@ -43,7 +44,7 @@ impl Payload {
             key_hash: b[5..25].try_into().ok()?,
             ip,
             port: u16::from_be_bytes([b[41], b[42]]),
-            tip: b[43..75].try_into().ok()?,
+            anchor: b[43..75].try_into().ok()?,
         })
     }
 
@@ -125,11 +126,11 @@ mod tests {
 
     #[test]
     fn payload_roundtrip() {
-        let p = Payload { key_hash: [7u8; 20], ip: "45.77.101.95".parse().unwrap(), port: 8080, tip: [9u8; 32] };
+        let p = Payload { key_hash: [7u8; 20], ip: "45.77.101.95".parse().unwrap(), port: 8080, anchor: [9u8; 32] };
         let d = Payload::decode(&p.encode()).unwrap();
         assert_eq!(d.ip, p.ip);
         assert_eq!(d.port, 8080);
-        assert_eq!(d.tip, p.tip);
+        assert_eq!(d.anchor, p.anchor);
         assert_eq!(d.key_hash, p.key_hash);
     }
 

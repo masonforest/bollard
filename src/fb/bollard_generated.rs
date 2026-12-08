@@ -2737,6 +2737,8 @@ impl<'a> ::flatbuffers::Follow<'a> for EpochStart<'a> {
 impl<'a> EpochStart<'a> {
   pub const VT_HEIGHT: ::flatbuffers::VOffsetT = 4;
   pub const VT_ENTRY_TXID: ::flatbuffers::VOffsetT = 6;
+  pub const VT_BLOCK_HASH: ::flatbuffers::VOffsetT = 8;
+  pub const VT_NO_HANDOFF_FROM: ::flatbuffers::VOffsetT = 10;
 
   #[inline]
   pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -2748,6 +2750,8 @@ impl<'a> EpochStart<'a> {
     args: &'args EpochStartArgs<'args>
   ) -> ::flatbuffers::WIPOffset<EpochStart<'bldr>> {
     let mut builder = EpochStartBuilder::new(_fbb);
+    builder.add_no_handoff_from(args.no_handoff_from);
+    if let Some(x) = args.block_hash { builder.add_block_hash(x); }
     if let Some(x) = args.entry_txid { builder.add_entry_txid(x); }
     builder.add_height(args.height);
     builder.finish()
@@ -2768,6 +2772,20 @@ impl<'a> EpochStart<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(EpochStart::VT_ENTRY_TXID, None)}
   }
+  #[inline]
+  pub fn block_hash(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(EpochStart::VT_BLOCK_HASH, None)}
+  }
+  #[inline]
+  pub fn no_handoff_from(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(EpochStart::VT_NO_HANDOFF_FROM, Some(0)).unwrap()}
+  }
 }
 
 impl ::flatbuffers::Verifiable for EpochStart<'_> {
@@ -2778,6 +2796,8 @@ impl ::flatbuffers::Verifiable for EpochStart<'_> {
     v.visit_table(pos)?
      .visit_field::<u32>("height", Self::VT_HEIGHT, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("entry_txid", Self::VT_ENTRY_TXID, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("block_hash", Self::VT_BLOCK_HASH, false)?
+     .visit_field::<u32>("no_handoff_from", Self::VT_NO_HANDOFF_FROM, false)?
      .finish();
     Ok(())
   }
@@ -2785,6 +2805,8 @@ impl ::flatbuffers::Verifiable for EpochStart<'_> {
 pub struct EpochStartArgs<'a> {
     pub height: u32,
     pub entry_txid: Option<::flatbuffers::WIPOffset<&'a str>>,
+    pub block_hash: Option<::flatbuffers::WIPOffset<&'a str>>,
+    pub no_handoff_from: u32,
 }
 impl<'a> Default for EpochStartArgs<'a> {
   #[inline]
@@ -2792,6 +2814,8 @@ impl<'a> Default for EpochStartArgs<'a> {
     EpochStartArgs {
       height: 0,
       entry_txid: None,
+      block_hash: None,
+      no_handoff_from: 0,
     }
   }
 }
@@ -2808,6 +2832,14 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> EpochStartBuilder<'a, 'b, A> 
   #[inline]
   pub fn add_entry_txid(&mut self, entry_txid: ::flatbuffers::WIPOffset<&'b  str>) {
     self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(EpochStart::VT_ENTRY_TXID, entry_txid);
+  }
+  #[inline]
+  pub fn add_block_hash(&mut self, block_hash: ::flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(EpochStart::VT_BLOCK_HASH, block_hash);
+  }
+  #[inline]
+  pub fn add_no_handoff_from(&mut self, no_handoff_from: u32) {
+    self.fbb_.push_slot::<u32>(EpochStart::VT_NO_HANDOFF_FROM, no_handoff_from, 0);
   }
   #[inline]
   pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> EpochStartBuilder<'a, 'b, A> {
@@ -2829,6 +2861,8 @@ impl ::core::fmt::Debug for EpochStart<'_> {
     let mut ds = f.debug_struct("EpochStart");
       ds.field("height", &self.height());
       ds.field("entry_txid", &self.entry_txid());
+      ds.field("block_hash", &self.block_hash());
+      ds.field("no_handoff_from", &self.no_handoff_from());
       ds.finish()
   }
 }
@@ -3430,8 +3464,8 @@ impl<'a> ::flatbuffers::Follow<'a> for Handoff<'a> {
 }
 
 impl<'a> Handoff<'a> {
-  pub const VT_REASON: ::flatbuffers::VOffsetT = 4;
-  pub const VT_REPLACED: ::flatbuffers::VOffsetT = 6;
+  pub const VT_TO: ::flatbuffers::VOffsetT = 4;
+  pub const VT_BLOCK_HASH: ::flatbuffers::VOffsetT = 6;
 
   #[inline]
   pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -3443,25 +3477,25 @@ impl<'a> Handoff<'a> {
     args: &'args HandoffArgs<'args>
   ) -> ::flatbuffers::WIPOffset<Handoff<'bldr>> {
     let mut builder = HandoffBuilder::new(_fbb);
-    if let Some(x) = args.replaced { builder.add_replaced(x); }
-    if let Some(x) = args.reason { builder.add_reason(x); }
+    if let Some(x) = args.block_hash { builder.add_block_hash(x); }
+    if let Some(x) = args.to { builder.add_to(x); }
     builder.finish()
   }
 
 
   #[inline]
-  pub fn reason(&self) -> Option<&'a str> {
+  pub fn to(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
     // Safety:
     // Created from valid Table for this object
     // which contains a valid value in this slot
-    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(Handoff::VT_REASON, None)}
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(Handoff::VT_TO, None)}
   }
   #[inline]
-  pub fn replaced(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+  pub fn block_hash(&self) -> Option<&'a str> {
     // Safety:
     // Created from valid Table for this object
     // which contains a valid value in this slot
-    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(Handoff::VT_REPLACED, None)}
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(Handoff::VT_BLOCK_HASH, None)}
   }
 }
 
@@ -3471,22 +3505,22 @@ impl ::flatbuffers::Verifiable for Handoff<'_> {
     v: &mut ::flatbuffers::Verifier, pos: usize
   ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
     v.visit_table(pos)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("reason", Self::VT_REASON, false)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("replaced", Self::VT_REPLACED, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("to", Self::VT_TO, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("block_hash", Self::VT_BLOCK_HASH, false)?
      .finish();
     Ok(())
   }
 }
 pub struct HandoffArgs<'a> {
-    pub reason: Option<::flatbuffers::WIPOffset<&'a str>>,
-    pub replaced: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+    pub to: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+    pub block_hash: Option<::flatbuffers::WIPOffset<&'a str>>,
 }
 impl<'a> Default for HandoffArgs<'a> {
   #[inline]
   fn default() -> Self {
     HandoffArgs {
-      reason: None,
-      replaced: None,
+      to: None,
+      block_hash: None,
     }
   }
 }
@@ -3497,12 +3531,12 @@ pub struct HandoffBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
 }
 impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> HandoffBuilder<'a, 'b, A> {
   #[inline]
-  pub fn add_reason(&mut self, reason: ::flatbuffers::WIPOffset<&'b  str>) {
-    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(Handoff::VT_REASON, reason);
+  pub fn add_to(&mut self, to: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(Handoff::VT_TO, to);
   }
   #[inline]
-  pub fn add_replaced(&mut self, replaced: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
-    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(Handoff::VT_REPLACED, replaced);
+  pub fn add_block_hash(&mut self, block_hash: ::flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(Handoff::VT_BLOCK_HASH, block_hash);
   }
   #[inline]
   pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> HandoffBuilder<'a, 'b, A> {
@@ -3522,8 +3556,8 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> HandoffBuilder<'a, 'b, A> {
 impl ::core::fmt::Debug for Handoff<'_> {
   fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
     let mut ds = f.debug_struct("Handoff");
-      ds.field("reason", &self.reason());
-      ds.field("replaced", &self.replaced());
+      ds.field("to", &self.to());
+      ds.field("block_hash", &self.block_hash());
       ds.finish()
   }
 }

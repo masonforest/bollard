@@ -34,12 +34,12 @@ pub struct EnterArgs {
     /// Public port
     #[arg(long, env = "PUBLIC_PORT", default_value_t = 8080)]
     pub public_port: u16,
-    /// Postgres connection string, to read the log tip to commit to
+    /// Postgres connection string, to read the log and anchor its newest EpochStart or Handoff
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: Option<String>,
-    /// Commit to this tip instead of reading the database (hex, 32 bytes; zeros at genesis)
+    /// Anchor this log entry instead of reading the database (hex, 32 bytes; zeros for none)
     #[arg(long)]
-    pub tip: Option<String>,
+    pub anchor: Option<String>,
     #[arg(long, env = "BITCOIN_RPC", default_value = "https://bitcoin.publicnode.com")]
     pub bitcoin_rpc: String,
     /// Esplora-style API for listing this address's coins
@@ -73,15 +73,15 @@ pub async fn enter(a: EnterArgs) -> Result<()> {
     println!("node key hash: {}", hex::encode(kp.key_hash()));
     println!("bitcoin address: {addr}");
 
-    let tip: [u8; 32] = match (&a.tip, &a.database_url) {
-        (Some(t), _) => hex::decode(t)?.try_into().map_err(|_| anyhow!("tip must be 32 bytes"))?,
+    let anchor: [u8; 32] = match (&a.anchor, &a.database_url) {
+        (Some(t), _) => hex::decode(t)?.try_into().map_err(|_| anyhow!("anchor must be 32 bytes"))?,
         (None, Some(url)) => {
             let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(url).await?;
-            crate::db::head(&pool).await?.map(|(_, h, _)| h).unwrap_or([0u8; 32])
+            crate::db::newest_boundary(&pool).await?.unwrap_or([0u8; 32])
         }
         (None, None) => [0u8; 32],
     };
-    println!("committing to tip: {}", hex::encode(tip));
+    println!("anchoring: {}", hex::encode(anchor));
 
     let utxos: Vec<Utxo> = reqwest::get(format!("{}/address/{addr}/utxo", a.esplora.trim_end_matches('/'))).await?.error_for_status()?.json().await?;
     let utxos: Vec<Utxo> = utxos.into_iter().filter(|u| u.status.confirmed).collect();
@@ -96,7 +96,7 @@ pub async fn enter(a: EnterArgs) -> Result<()> {
         bail!("{addr} holds {total} sats; the fee of {} plus {VANITY_SATS} sats to {VANITY} plus 546 sats of change needs more", a.fee);
     }
 
-    let payload = Payload { key_hash: kp.key_hash(), ip: a.public_ip.parse()?, port: a.public_port, tip };
+    let payload = Payload { key_hash: kp.key_hash(), ip: a.public_ip.parse()?, port: a.public_port, anchor };
     let data = PushBytesBuf::try_from(payload.encode().to_vec()).map_err(|_| anyhow!("payload too long"))?;
     let spk = addr.script_pubkey();
     let mut tx = Transaction {

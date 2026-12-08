@@ -153,12 +153,28 @@ export async function createPasskey(name = 'Bollard') {
   const spki = new Uint8Array(cred.response.getPublicKey());
   return { id: b64url.enc(new Uint8Array(cred.rawId)), pubkey: hex.enc(spki.slice(-65)) };
 }
-export async function signInPasskey(knownId) {
+/** Did this passkey assertion come from this P-256 key? */
+export async function assertionMatches(response, pubkeyHex) {
+  const key = await crypto.subtle.importKey('raw', hex.dec(pubkeyHex), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const auth = new Uint8Array(response.authenticatorData);
+  const signed = new Uint8Array(auth.length + 32);
+  signed.set(auth); signed.set(await sha256(new Uint8Array(response.clientDataJSON)), auth.length);
+  return crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, derToRaw(new Uint8Array(response.signature)), signed);
+}
+/**
+ * Sign in with a passkey. `known` is the { id, pubkey } this device remembers, if any;
+ * otherwise `lookup(id)` asks a node for the account. The node is not trusted: the
+ * passkey's signature has to match the key it names.
+ */
+export async function signInPasskey(known, lookup) {
   const cred = await navigator.credentials.get({ publicKey: {
     challenge: crypto.getRandomValues(new Uint8Array(32)), userVerification: 'required',
-    allowCredentials: knownId ? [{ type: 'public-key', id: b64url.dec(knownId) }] : [],
+    allowCredentials: known ? [{ type: 'public-key', id: b64url.dec(known.id) }] : [],
   } });
-  return b64url.enc(new Uint8Array(cred.rawId));
+  const id = b64url.enc(new Uint8Array(cred.rawId));
+  const pubkey = known?.id === id ? known.pubkey : await lookup(id);
+  if (!(await assertionMatches(cred.response, pubkey))) throw new Error('The node returned the wrong account for this passkey.');
+  return { id, pubkey };
 }
 /** Sign Tx bytes with a passkey: the challenge is the base64url of SHA256(tx). */
 export async function signTxPasskey(txBytes, credId) {

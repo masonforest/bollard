@@ -1,6 +1,6 @@
-# Bollard: Protocol Design v0.2
+# Bollard: Protocol Design v0.3
 
-October 2026
+December 2026
 
 ## Summary
 
@@ -8,7 +8,7 @@ Bollard is a cross-chain exchange with a real order book, finalized on Bitcoin. 
 
 Every account picks a currency. Send someone dollars and they receive dollars; send them dollars when they hold bitcoin and the network converts on the way at the best price on the book, in the same transaction. Accounts are passkeys, so there is nothing to back up and nothing to paste.
 
-One leader at a time sequences transactions in realtime. That leader is chosen by a fee-weighted lottery, run entirely through Bitcoin OP\_RETURN data, in every Bitcoin block that has entries. A Bitcoin miner can enter at no cost, because the entry fee is paid to whoever mines the block. This is by design. The leader's log is finalized when the next winning lottery entry commits to it on Bitcoin.
+One leader at a time sequences transactions in realtime. That leader is chosen by a fee-weighted lottery, run entirely through Bitcoin OP\_RETURN data, in every Bitcoin block that has entries. A Bitcoin miner can enter at no cost, because the entry fee is paid to whoever mines the block. This is by design. When the next block arrives the leader signs a handoff to the next winner, and that handoff is what pays it. Each lottery entry also names the newest part of the log its sender holds, so the winners themselves write the log's history into Bitcoin: an epoch is normally final two blocks after it began.
 
 ## Actors and components
 
@@ -19,7 +19,7 @@ There are five kinds of participant. Only the leader has any power, and only for
 | Maker (issuer) | Stakes BLRD; issues options on coins it holds; sells them for on-chain payment (a deposit) or on the book; delivers the coin when a holder exercises | The spread; the stake back when it unstakes |
 | Holder (user) | Keeps a balance of options in a chosen currency; sends, receives and trades them instantly; exercises to take the coin out; needs no BLRD | The coin on exercise, or a share of the issuer's stake if the issuer fails to deliver |
 | Node (follower) | Replays the leader's log, watches external chains, serves reads | Nothing directly; runs one to verify and to be eligible to lead |
-| Leader | The node whose lottery entry won the current Bitcoin block; sequences every transaction in realtime, asserts external confirmations, mints its reward | The block's BLRD issuance plus all fees in that epoch |
+| Leader | The node whose lottery entry won the current Bitcoin block; sequences every transaction in realtime, asserts external confirmations, hands off to the next leader | The block's BLRD issuance, paid by the handoff, plus all fees in that epoch |
 | Bitcoin miner | Mines blocks as usual; may include its own lottery entry and pay the entry fee to itself | Leadership of the block it mines, at no cost |
 | External chains | The chains the supported assets live on carry the actual payments; the network only watches them | Ordinary transaction fees |
 
@@ -31,7 +31,7 @@ Bitcoin picks the leader and finalizes its log, coins move on the external chain
 
 ## The Bitcoin lottery
 
-One Bitcoin transaction does three jobs: it enters the lottery, it announces where the entrant's node lives, and it commits to a checkpoint of the log. Bollard never writes anything else to Bitcoin.
+One Bitcoin transaction does three jobs: it enters the lottery, it announces where the entrant's node lives, and it anchors the log by naming an entry in it. Bollard never writes anything else to Bitcoin.
 
 ### Entry transaction
 
@@ -44,7 +44,7 @@ Any Bitcoin transaction with exactly one OP\_RETURN output carrying this 75-byte
 | key hash | 20 | HASH160 of the entrant's secp256k1 signing key (the key itself is revealed in the node's first signed log entry) |
 | ip | 16 | IPv6, or IPv4 mapped (`::ffff:a.b.c.d`) |
 | port | 2 | big-endian |
-| tip | 32 | hash of the newest log entry the entrant has seen; all zeros at genesis |
+| anchor | 32 | hash of the newest EpochStart or Handoff in the entrant's log; all zeros for none |
 
 75 bytes sits under the 80-byte limit that older Bitcoin Core versions relay by default, so no node operator has to change settings.
 
@@ -61,18 +61,18 @@ Consequence: non-miners only ever win blocks whose miner did not enter, with pro
 1. Eligible entries = valid entries in block N. An entry is used once; it does not carry over.
 2. seed = SHA256d(block hash of N, then the string `bollard/v1`).
 3. Rank the entries by drawing them one at a time, each draw weighted by fee, with no entry drawn twice. Draw number i (starting at 0) goes like this: compute r = SHA256(seed, i) modulo the total fee of the entries not yet drawn. Then go through the undrawn entries in txid order, adding up their fees as you go; the first entry at which the running total exceeds r is drawn and takes rank i. Repeat until no entries are left. An entry's chance of being drawn first is its fee divided by the block's total entry fees, and every node gets the same ranking because the seed, the fees and the txid order all come from the block.
-4. Leader for block N = the first entry in rank order whose tip commitment is valid: the committed entry exists and descends from the checkpoint of block N−1.
-5. If block N has no entries, or none that are valid, the leader stays the same: the leader of block N−1 keeps leading through block N and mints block N's reward as well, and the checkpoint stays where it was. After genesis there is always exactly one leader; a block without a lottery is just a block the leader keeps working through. If the leader fails during such a stretch, failover uses the rank order from the most recent block that had entries, then earlier leaders.
+4. Leader for block N = the entry with rank 0. What it anchored makes no difference.
+5. If block N has no entries, the leader of block N−1 leads block N too. After genesis every block has exactly one leader.
 
-Every node computes the same ranking from Bitcoin data alone. The ranking also gives the fallback order if the winner is unreachable.
+Every node computes the same leader from Bitcoin data alone, without looking at the log. Only a Bitcoin block changes the leader: there is no timeout, no vote and no understudy, so a node that drops out and comes back never finds that someone took its place mid-block.
 
 ### Self-election
 
 The miner of block N chooses which entries it includes and can always win. Grinding the block hash to favor a particular non-self entry is pointless: the miner can just enter itself. So the only thing a miner gains is one epoch of leadership per block it mines, which is exactly what the design offers.
 
-### Checkpoint commitment
+### The anchor
 
-The winning entry's tip becomes the checkpoint for block N. A later entry whose tip does not descend from the current checkpoint is invalid and skipped (rule 4), so checkpoints only move forward. The winner's own sequencing continues from the newest log entry it holds, which is at or after its committed tip, so finality trails the live head by a few seconds to a few minutes.
+The winning entry's anchor is the winner's public statement of which log it holds. Only the winner's counts; the other entries' anchors are ignored. An entry is written before its block is mined, so the anchor in block N+2 normally names the EpochStart of N+1, which sits on top of the whole of epoch N. The rules under Finality turn these statements into history that is hard to rewrite.
 
 ## Realtime sequencing
 
@@ -101,35 +101,73 @@ The leader is a sequencer: it takes signed transactions over the network, orders
 
 ### Kinds
 
-- User-signed: Transfer, Stake, Unstake, Mint, Burn, Liquidate, Send, SetCurrency, PlaceOrder, CancelOrder, Claim, ReportPayment, Exercise.
-- Leader-asserted: EpochStart (height, entry txid; mints the reward), ClaimExpired (claim), LegIncluded (leg, txid, block hash, height), ClaimVoid (claim), LegMissed (leg), MatchClosed (returns or slashes the reserved stake), Liquidated (issuer), Handoff (reason, replaced leader).
+- User-signed: Transfer, Stake, Unstake, Mint, Burn, Liquidate, Send, SetCurrency, PlaceOrder, CancelOrder, Claim, ReportPayment, Exercise, SetReceiveAddress.
+- Leader-asserted: EpochStart (height, entry txid, block hash, and the last epoch in the log if it starts without a handoff), ClaimExpired (claim), LegIncluded (leg, txid, block hash, height), ClaimVoid (claim), LegMissed (leg), MatchClosed (returns or slashes the reserved stake), Liquidated (issuer), Handoff (next leader, hash of the next block; mints the reward).
 
 Rule: every leader-asserted entry must be checkable by any node from Bitcoin, the external chains and prior state. A follower that finds one false treats the log as invalid from that entry on.
 
-### Handoff at a new block
+### Epochs
 
-A block with no valid winner causes no handoff; the current leader simply continues. When block N+1 arrives with a valid winner, the winner starts from the newest entry it holds; its first entry is EpochStart with prev = that entry. The old leader stops when it sees the block or the new leader's first entry. Anything the old leader signed after that point is orphaned and gets resubmitted; nonces make resubmission harmless.
+An epoch is one leader's turn, one Bitcoin block long.
 
-### Failover inside an epoch
+1. The leader of block N opens with EpochStart(N).
+2. When block N+1 arrives it signs Handoff as its last entry, naming block N+1 and that block's leader. Any other name is invalid. Nothing may follow a handoff in the same epoch.
+3. The leader of N+1 builds EpochStart(N+1) directly on that handoff. A leader that carries over hands off to itself.
+4. If the last epoch in the log is P, the leader of P+2 or any later block may start without waiting for what is missing. Its EpochStart records that it had no handoff from P, so the gap is in the log for everyone to see.
 
-If followers cannot reach the leader for 30 s, they treat it as down. They move to the next entry in that block's rank order, and if the ranking is exhausted, to the previous epoch's leader. The replacement's first entry is Handoff, built on the newest entry it holds. Two leaders may briefly coexist; the next block's winning commitment decides which log survives.
+The handoff mints the block's BLRD, so a leader that disappears or refuses to hand off is not paid, and that reward is never minted. There is no leader stake and no slashing.
+
+A leader may leave out any transaction for its block, as a Bitcoin miner may. If a leader dies, or a winner never shows up, the log waits for the next block that allows a start: usually one block, two at worst if the leader dies early in its own, and longer if the next winners are missing too. Until then nothing is sequenced. Balances are untouched, and the settlement deadlines below allow for one such gap.
 
 ## Finality
 
-Two levels, and users pick the one they trust for a given amount, the same way they pick confirmations on Bitcoin.
+There are three levels, and users pick the one they trust for a given amount.
 
-- Soft: a signed receipt from the current leader. It holds unless the leader fails, equivocates or is replaced before the next block. Fine for placing and cancelling orders and for small transfers.
-- Hard: an entry is final once it is an ancestor of the tip committed by a winning entry on Bitcoin. Reverting it means reorging Bitcoin past that block. Wait 1 block for ordinary trades (the settlement legs take longer anyway) and 6 for large BLRD transfers.
+- Received: a signed receipt from the current leader, in milliseconds. It holds unless the leader signs a second version of its log, fails before anyone has the entry, or its block is reorged. Fine for orders and small transfers.
+- Handed off: the epoch is closed and the next leader has built on it, about one block later. Undoing it takes a Bitcoin reorg or a leader signing two versions.
+- Final: a winning entry on Bitcoin has anchored it. Epoch N is normally final at block N+2. If the winner of N+2 anchored nothing new, the next winner that does makes it final. If nobody enters the lottery nothing becomes final, however long the leader carries over.
+
+### What is final
+
+A winning anchor makes everything up to the entry it names final, provided the node holds that entry.
+
+A winning anchor that names something the node has never seen may point at a hidden version of the log. The node asks its peers for it. Until it turns up, nothing new becomes final unless the node's own branch has 6 more winning anchors than the unknown ones.
+
+A running node never undoes a final entry, with one exception: Bitcoin itself reorganizes.
 
 ### Fork choice
 
-- The canonical log is the chain of winning commitments on Bitcoin, followed by the current leader's live entries.
-- Validity beats anchoring. An invalid entry invalidates everything after it, and an entry that commits to an invalid tip is skipped in the draw. A leader cannot make a false confirmation final by getting it committed.
-- Availability: an entrant whose committed tip a node cannot fetch (from the entrant's own IP, then from other followers) is skipped by that node. Followers gossip log segments, so this converges, and any split heals at the next block.
+Two valid versions of the log can exist only if a leader signed twice in the same place, or if a leader started without a handoff that did exist. A node settles it in this order:
+
+1. Final entries stay.
+2. The branch anchored first wins, unless the other has at least 6 more winning anchors.
+3. If neither is anchored, a branch containing a handoff beats one that claims the handoff never came. This stops applying once 6 epochs have closed after the claim, so an old handoff cannot be produced later to undo them.
+4. Otherwise, the branch the current leader is on.
+
+Validity comes before all of this: a branch with an invalid entry is cut at that entry, whoever anchored it. Branches carry their own proof, so a node can offer one to any other node, and a leader that missed a handoff is shown it and rebuilds on top. When a node sees that a leader signed twice in the same place it keeps both entries and publishes them. The protocol does not punish it; a large pool has its name to lose.
 
 ### Bitcoin reorgs
 
-Bollard follows Bitcoin's chain exactly. If Bitcoin reorgs, the epochs, leaders and checkpoints of the replaced blocks are recomputed, and live entries from a replaced leader are orphaned and resubmitted. There is no built-in confirmation lag; depth is the user's choice, as on Bitcoin.
+Leaders are recomputed from the new blocks, and every EpochStart and Handoff names the block hash it relied on, so what must go is never in doubt. For epoch N:
+
+| Block replaced | Effect |
+| --- | --- |
+| N+2 | Epoch N stays but loses that anchor, and is final again when another lands |
+| N+1 | Epoch N's entries stay; its leader signs a new handoff; epoch N+1 is orphaned |
+| N | Epoch N and everything after it are orphaned, even if the same leader wins again |
+
+Orphaned user transactions are submitted again by the nodes that held them; nonces make duplicates harmless. One that no longer applies is dropped.
+
+### What it takes to undo a final epoch
+
+Either a reorg of at least three blocks that replaces block N itself, or a reorg of the block that anchored it together with a second version signed by leader N. For large amounts wait for 6 blocks on top of the anchor, as on Bitcoin.
+
+Two costs remain. They are the price of having no votes and no stake.
+
+- A winner can anchor junk. Nodes cannot tell it from a hidden branch, so finality pauses until the honest branch leads by 6, about an hour if every block has a winner that anchors it and longer otherwise. Trading continues meanwhile.
+- A node that was not online to see the history judges by anchors alone. A pool that signs two versions and gets 6 anchors ahead with the hidden one can mislead new nodes for a while. At 20% of the wins an attempt succeeds about 0.006% of the time, at 30% about 0.3%, at 40% about 6%. Nodes already running are not affected.
+
+The design leans on who the winners are expected to be: a few large Bitcoin pools with known names and a lasting interest in BLRD. If one party wins most blocks, it controls finality for new nodes, as a majority miner does on Bitcoin.
 
 ## Accounts
 
@@ -198,8 +236,6 @@ The book lives in the log, and every node rebuilds it from there. Makers rest or
 | market, side | a pair of supported assets, and buy or sell |
 | settle | on the ledger, or on chain |
 | mint | on-chain orders only: escrow nothing now; mint the options against the stake when a taker claims, staking the maker's free BLRD as needed. The book shows such an order's live capacity. If the claim is voided the options are destroyed again. |
-
-A maker need not rest deposit orders at all. SetReceiveAddress(chain, address) is a standing offer: the node keeps a minting order open, one for one and never expiring, for every asset on that chain, paid to that address. A holder can then deposit bitcoin or dollars whenever a maker with spare capacity exists, and the maker's BLRD is staked the moment the deposit is claimed.
 | quantity | in base units; partial claims allowed |
 | price | limit, quote per base |
 | claim bond | BLRD a claimant must lock to claim an on-chain order; default 0 |
@@ -207,6 +243,8 @@ A maker need not rest deposit orders at all. SetReceiveAddress(chain, address) i
 | expiry | a Bitcoin height; the order cancels itself there |
 
 A sell order escrows the base (options, or BLRD) at placement; a ledger buy order escrows the quote. Escrow is what backs a resting order, so there is no separate bond.
+
+A maker need not rest deposit orders at all. SetReceiveAddress(chain, address) is a standing offer: the node keeps a minting order open, one for one and never expiring, for every asset on that chain, paid to that address. A holder can then deposit bitcoin or dollars whenever a maker with spare capacity exists, and the maker's BLRD is staked the moment the deposit is claimed.
 
 ### Claim (taker)
 
@@ -219,7 +257,7 @@ A sell order escrows the base (options, or BLRD) at placement; a ledger buy orde
 
 1. Price-time priority among resting orders: best price first, then lowest seq.
 2. A ledger claim fills at once: the taker's quote (or base) is debited, the maker's escrow is released to the taker, and the match is recorded closed in the same entry. Nothing waits.
-3. An on-chain claim holds the order for the claimant for 3 minutes of leader time. If no payment txid is posted by then, it reopens for anyone.
+3. An on-chain claim holds the order for the claimant for 3 minutes of leader time, counted again from the start of each epoch, so a claimant who paid while no leader was running can still report it. If no payment txid is posted by then, it reopens for anyone.
 4. Cancel removes the unclaimed remainder at once and returns its escrow. Claimed quantity cannot be cancelled.
 5. Dust: each adapter sets a minimum quantity for its asset.
 6. One payment, one match. A transaction id can satisfy only one leg on the whole ledger, and the per-claim addresses above are what make that safe in practice.
@@ -249,7 +287,7 @@ Coins move on chain in exactly two cases: a deposit, where a taker pays a maker 
 | Deposit: taker never posts a txid | Claim expires after 3 minutes; order reopens; any claim bond goes to the maker |
 | Deposit: payment not in a block by the taker deadline | Claim void; order reopens; any claim bond goes to the maker |
 | Deposit: payment in a block | Options released to the taker; match closed |
-| Exercise: delivery not deep by the maker deadline plus 2 blocks of grace | The reserved stake goes to the holder; if it was worth less than the coin owed, the other issuers of that asset make up the gap from their stakes in proportion to what they issued |
+| Exercise: delivery not deep by the maker deadline plus 3 blocks of grace | The reserved stake goes to the holder; if it was worth less than the coin owed, the other issuers of that asset make up the gap from their stakes in proportion to what they issued |
 | Exercise: delivery reorged out before it is deep | Counts as not delivered; same as the row above |
 | Exercise: delivery deep | Reserved stake, minus the fee, back to the issuer's pool, or to whoever else delivered; match closed |
 
@@ -267,7 +305,7 @@ BLRD has three jobs: back options (stake), pay for sequencing (fees to the leade
 
 ### Issuance
 
-Each block's leader mints R = Bitcoin's block subsidy at that height, denominated in BLRD. That is 3.125 BLRD per block today, halving when Bitcoin halves, reaching zero around 2140. The curve is already understood by everyone, so nobody has to argue about it. It is minted in an EpochStart entry, one per Bitcoin block, whether or not that block had a lottery: a leader who carries over through quiet blocks earns their rewards too.
+Each block's leader mints R = Bitcoin's block subsidy at that height, denominated in BLRD. That is 3.125 BLRD per block today, halving when Bitcoin halves, reaching zero around 2140. The curve is already understood by everyone, so nobody has to argue about it. It is minted by the Handoff that closes the epoch, whether or not the block had a lottery: a leader who carries over through quiet blocks earns their rewards too. An epoch that is never handed off mints nothing, so the supply can only fall short of Bitcoin's curve, never exceed it.
 
 ### Fees
 
@@ -296,24 +334,26 @@ A node follows Bitcoin, replays the log, keeps the state, and watches the chains
 
 - follower (default): syncs the log from the leader, verifies everything, serves reads, forwards writes to the leader.
 - leader: switches on by itself when the node's entry wins. Same program.
-- enter: builds and broadcasts an entry transaction carrying the node's current tip.
+- enter: builds and broadcasts an entry transaction anchoring the node's newest EpochStart or Handoff.
 
 ### Determinism
 
-- No wall clock inside the state transition. The only time is Bitcoin height; the leader's `time` field is never used for a decision.
+- No wall clock inside the state transition. The only time is Bitcoin height; the one exception is the 3-minute claim window, which reads the `time` field in the log, never a node's own clock.
 - Integers in base units everywhere; no floats.
 - Payloads have one canonical encoding before hashing and signing.
 
 ## Security analysis
 
-The worst a leader can do is waste one Bitcoin block. It cannot take coins, because it never holds any, and it cannot make a lie final, because every node checks every assertion.
+A leader can censor for its block, leave without handing off, or sign two versions of its epoch. It cannot take coins, because it never holds any, and it cannot make a lie final, because every node checks every assertion.
 
 | Threat | Worst case | Mitigation |
 | --- | --- | --- |
-| Leader equivocates (two logs) | Soft receipts in that epoch are unreliable | Next block's winning commitment picks one log; users wait for hard finality on anything that matters; a leader bond is a v2 option |
-| Leader censors transactions | Delay of one epoch | Deadlines and the 2-block grace are measured in Bitcoin blocks, so two consecutive censoring leaders are needed to cause a wrongful default |
-| Leader asserts a false LegIncluded | A bond could be released or slashed wrongly | Every follower verifies against its own chain node; the log is invalid from that entry on, and later winners that build on it are skipped |
-| Leader withholds the log it committed to | Nodes cannot verify the checkpoint | Entrant is skipped; followers gossip log segments; the next block resolves any split |
+| Leader equivocates (two logs) | Soft receipts in that epoch are unreliable | The first version anchored on Bitcoin wins; both signatures are kept and published; users wait for finality on anything that matters |
+| Leader censors transactions | Delay of one epoch | Accepted, as with a Bitcoin miner. Deadlines have 3 blocks of grace, enough to outlast one leader that censors and then withholds its handoff |
+| Leader asserts a false LegIncluded | A bond could be released or slashed wrongly | Every follower verifies against its own chain node; the log is invalid from that entry on, and the next honest winner allowed to start builds on the last valid one |
+| Winner anchors junk or a hidden branch | Finality pauses; trading does not | Nodes ask peers for it, and finality resumes once the known branch leads by 6 |
+| Hidden branch shown to new nodes | A new node follows the wrong log for a while | It needs a leader that signed twice and 6 more anchors than the public branch; nodes already running keep what is final |
+| Leader starts without a handoff that exists | One epoch is in doubt | Any node can show the handoff; the branch that has it wins |
 | Miner elects itself | One epoch of leadership per block mined | Intended; that is the opt-in path for miners |
 | Sybil entries | None | Weight is the fee; splitting a fee across entries changes nothing |
 | Bitcoin reorg | Replaced blocks' epochs are recomputed | Users wait the depth they want, as on Bitcoin |
@@ -324,7 +364,7 @@ The worst a leader can do is waste one Bitcoin block. It cannot take coins, beca
 | Issuer unstakes ahead of a default | Holders find the pool empty | Unstaking waits 144 blocks and stays slashable meanwhile, longer than any maker deadline plus grace |
 | Claim a deposit and never pay (griefing) | A maker's order is locked for 3 minutes | Claim expires and the order reopens; a maker-set claim bond goes to the maker; per-account rate limit |
 | Deposit payment reorged out after inclusion | The taker keeps options it did not pay for | Deposit makers set their chain's depth and a claim bond; small by construction since options are released only at inclusion |
-| Unreachable or DoS'd leader | Stall of up to 30 s | Failover to the next ranked entry, then the previous leader; the leader's IP is public by design, so run it like any public server |
+| Unreachable or DoS'd leader | Nothing is sequenced for a block or two, longer if the next winners are down too | It forfeits its reward, and a later winner starts without it; the leader's IP is public by design, so run it like any public server |
 | Lost passkey | The account is unreachable | Passkeys sync through the platform's store; a second passkey on the same account is a v2 option |
 
 ## Initial parameters
@@ -336,8 +376,9 @@ Starting values for v1; all fixed per software version.
 | Epoch | 1 Bitcoin block | Bitcoin is the only clock |
 | Entry payload | 75 bytes, magic `BLRD`, version 1 | Under the 80-byte OP\_RETURN default of older Bitcoin Core versions |
 | Entry weight | fee in satoshis | Pays miners, no burn address |
-| Leader timeout | 30 s unreachable | Failover to the next ranked entry |
-| Claim window | 3 minutes of leader time | Enough to broadcast a deposit payment; a dead claim costs the maker little |
+| Anchor lead | 6 winning anchors | What a later branch needs to displace one anchored first, and what finality needs while an anchor is unknown |
+| Late handoff limit | 6 closed epochs | After that a start without a handoff stands |
+| Claim window | 3 minutes of leader time, from the claim or the start of the current epoch | Enough to broadcast a deposit payment; a dead claim costs the maker little |
 | Deep (stake release) | per chain, set by its adapter, at or beyond the chain's own finality (3 confirmations on Bitcoin) | Gates only the return of reserved stake on exercise; nobody else waits for it |
 | Taker deadline | per chain, set by its adapter; counted in Bitcoin blocks from a deposit claim | Payment in a block by then, or the claim is void |
 | Maker deadline | per chain, set by its adapter; counted in Bitcoin blocks from an exercise | Then the reserved stake goes to the holder |
@@ -347,7 +388,7 @@ Starting values for v1; all fixed per software version.
 | Liquidation floor | 110% | Under it the leader liquidates at the next block; debt and stake pass to the other issuers |
 | Oracle windows | 144 blocks, then 4,320 | A day of fills, a month as the fallback |
 | Genesis BLRD price | $1 | Used only until BLRD/USDC has traded |
-| Grace G | 2 blocks | One censoring leader cannot cause a default |
+| Grace G | 3 blocks | One leader that censors and then withholds its handoff cannot cause a default |
 | Issuance | Bitcoin subsidy at that height, in BLRD (3.125 now) | Known curve, no debate |
 | Exercise fee | 0.001 BLRD, paid by the issuer out of reserved stake | Sequencing has a price; holders pay nothing |
 | Ledger fees | 0 | Sends, trades and conversions are free |
@@ -355,4 +396,4 @@ Starting values for v1; all fixed per software version.
 | Default currency | USD (USDC on Ethereum) | What most people mean by money |
 | Dust minimums | per asset, set by its adapter | Below the fees to move them |
 | Base unit | 1 BLRD = 10^8 rill | Same precision as Bitcoin |
-| Suggested finality | 1 block for ordinary sends and trades, 6 for large ones | Users choose, as on Bitcoin |
+| Suggested finality | The receipt for small sends and trades, final for ordinary ones, 6 blocks past final for large ones | Users choose, as on Bitcoin |
