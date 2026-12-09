@@ -78,9 +78,41 @@ impl BtcRpc {
         self.call_opt("getblockheader", json!([hash, true]), -5).await
     }
 
-    /// Full block with every transaction decoded and each transaction's fee.
+    /// A block in the shape of `getblock <hash> 2`, cut down to what the lottery reads:
+    /// previousblockhash, time, and the transactions with an OP_RETURN that could be an
+    /// entry, each with its fee. Built from the raw block, because public endpoints
+    /// increasingly refuse verbosity 2 without a paid token; each candidate's fee comes
+    /// from the transactions its inputs spend.
     pub async fn block_full(&self, hash: &str) -> Result<Value> {
-        self.call("getblock", json!([hash, 2]), ).await
+        let raw = self.call("getblock", json!([hash, 0])).await?;
+        let bytes = hex::decode(raw.as_str().ok_or_else(|| anyhow!("getblock {hash} returned no hex"))?)?;
+        let block: bitcoin::Block = bitcoin::consensus::deserialize(&bytes)?;
+        if block.block_hash().to_string() != hash {
+            bail!("getblock {hash} returned another block");
+        }
+        let mut txs = Vec::new();
+        for tx in &block.txdata {
+            let entry_like = tx.output.iter().any(|o| {
+                let b = o.script_pubkey.as_bytes();
+                b.len() == 2 + crate::lottery::PAYLOAD_LEN && b[0] == 0x6a && b[1] as usize == crate::lottery::PAYLOAD_LEN && b[2..6] == crate::lottery::MAGIC[..]
+            });
+            if !entry_like || tx.is_coinbase() {
+                continue;
+            }
+            let mut fee: i64 = -tx.output.iter().map(|o| o.value.to_sat() as i64).sum::<i64>();
+            for i in &tx.input {
+                let prev = self.call("getrawtransaction", json!([i.previous_output.txid.to_string(), true])).await?;
+                let v = prev.pointer(&format!("/vout/{}/value", i.previous_output.vout)).and_then(|v| v.as_f64()).ok_or_else(|| anyhow!("no output {} for an input", i.previous_output))?;
+                fee += (v * 1e8).round() as i64;
+            }
+            let vout: Vec<Value> = tx
+                .output
+                .iter()
+                .map(|o| json!({"scriptPubKey": {"type": if o.script_pubkey.is_op_return() { "nulldata" } else { "other" }, "hex": hex::encode(o.script_pubkey.as_bytes())}}))
+                .collect();
+            txs.push(json!({"txid": tx.compute_txid().to_string(), "fee": fee.max(0) as f64 / 1e8, "vout": vout}));
+        }
+        Ok(json!({"hash": hash, "previousblockhash": block.header.prev_blockhash.to_string(), "time": block.header.time, "tx": txs}))
     }
 
     pub async fn send_raw_transaction(&self, hex: &str) -> Result<String> {
@@ -151,5 +183,21 @@ mod tests {
         assert!(found.is_some(), "expected the funding transaction");
         let none = rpc.find_payment("bc1quud6049g028awqeq73tm3htsdzggdjdum4cwvw", 10_000_000, 0).await.unwrap();
         assert!(none.is_none(), "nobody paid 0.1 BTC");
+    }
+}
+
+
+#[cfg(test)]
+mod raw_block_tests {
+    /// Against a real endpoint: BTC_TEST_RPC=https://bitcoin.publicnode.com cargo test -- --ignored reads_entries
+    #[tokio::test]
+    #[ignore]
+    async fn reads_entries_from_a_raw_block() {
+        let rpc = super::BtcRpc::new(&std::env::var("BTC_TEST_RPC").unwrap(), "");
+        let hash = rpc.block_hash(971454).await.unwrap();
+        let entries = crate::lottery::entries_in_block(&rpc.block_full(&hash).await.unwrap());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].txid, "f79696ecc526f5497790d6eee3a77843027302fbf250cf5dcb28604a6ebf63e0");
+        assert_eq!(entries[0].fee_sats, 2000);
     }
 }
