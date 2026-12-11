@@ -159,8 +159,9 @@ impl Branch {
     }
 }
 
-/// Should we leave our branch for theirs? Both must already be valid, and ours must
-/// not be final. `theirs_leads`: the current leader is on their branch.
+/// Should we leave our branch for theirs? Both must already be valid. Bitcoin decides:
+/// what we have seen become final gets no special protection, so every node reaches the
+/// same answer from the same anchors. `theirs_leads`: the current leader is on their branch.
 pub fn prefer_theirs(ours: &Branch, theirs: &Branch, theirs_leads: bool) -> bool {
     let (o, t) = (ours.anchored.len(), theirs.anchored.len());
     if o + t > 0 {

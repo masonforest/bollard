@@ -213,15 +213,15 @@
 <h3>What is final</h3>
 <p>A winning anchor makes everything up to the entry it names final, provided the node holds that entry.</p>
 <p>A winning anchor that names something the node has never seen may point at a hidden version of the log. The node asks its peers for it. Until it turns up, nothing new becomes final unless the node's own branch has 6 more winning anchors than the unknown ones.</p>
-<p>A running node never undoes a final entry, with one exception: Bitcoin itself reorganizes.</p>
+<p>Final does not mean a node remembers it. Every node reaches the same verdict from the same Bitcoin blocks, so a node that joins late agrees with one that watched it happen. Undoing a final entry takes Bitcoin itself: a reorg, or another branch earning 6 more winning anchors (below).</p>
 <h3>Fork choice</h3>
-<p>Two valid versions of the log can exist only if a leader signed twice in the same place, or if a leader started without a handoff that did exist. A node settles it in this order:</p>
+<p>Bitcoin decides. Two valid versions of the log can exist only if a leader signed twice in the same place, or if a leader started without a handoff that did exist. A node settles it in this order:</p>
 <ol>
-<li>Final entries stay.</li>
-<li>The branch anchored first wins, unless the other has at least 6 more winning anchors.</li>
+<li>The branch anchored first in a winning entry wins, unless the other has at least 6 more winning anchors. This holds even against entries the node already counted as final: no node keeps a branch Bitcoin no longer favors.</li>
 <li>If neither is anchored, a branch containing a handoff beats one that claims the handoff never came. This stops applying once 6 epochs have closed after the claim, so an old handoff cannot be produced later to undo them.</li>
 <li>Otherwise, the branch the current leader is on.</li>
 </ol>
+<p>Rules 2 and 3 only ever settle the newest block or two, which no winning entry has anchored yet.</p>
 <p>Validity comes before all of this: a branch with an invalid entry is cut at that entry, whoever anchored it. Branches carry their own proof, so a node can offer one to any other node, and a leader that missed a handoff is shown it and rebuilds on top. When a node sees that a leader signed twice in the same place it keeps both entries and publishes them. The protocol does not punish it; a large pool has its name to lose.</p>
 <h3>Bitcoin reorgs</h3>
 <p>Leaders are recomputed from the new blocks, and every EpochStart and Handoff names the block hash it relied on, so what must go is never in doubt. For epoch N:</p>
@@ -249,13 +249,13 @@
 </table>
 <p>Orphaned user transactions are submitted again by the nodes that held them; nonces make duplicates harmless. One that no longer applies is dropped.</p>
 <h3>What it takes to undo a final epoch</h3>
-<p>Either a reorg of at least three blocks that replaces block N itself, or a reorg of the block that anchored it together with a second version signed by leader N. For large amounts wait for 6 blocks on top of the anchor, as on Bitcoin.</p>
+<p>One of three things: a Bitcoin reorg of at least three blocks that replaces block N itself; a reorg of the block that anchored it together with a second version signed by leader N; or a second version signed by leader N that then wins 6 more anchors than the public one. For large amounts wait for 6 blocks on top of the anchor, as on Bitcoin.</p>
 <p>Two costs remain. They are the price of having no votes and no stake.</p>
 <ul>
 <li>A winner can anchor junk. Nodes cannot tell it from a hidden branch, so finality pauses until the honest branch leads by 6, about an hour if every block has a winner that anchors it and longer otherwise. Trading continues meanwhile.</li>
-<li>A node that was not online to see the history judges by anchors alone. A pool that signs two versions and gets 6 anchors ahead with the hidden one can mislead new nodes for a while. At 20% of the wins an attempt succeeds about 0.006% of the time, at 30% about 0.3%, at 40% about 6%. Nodes already running are not affected.</li>
+<li>A pool that signs two versions of its epoch, keeps one hidden, and then wins 6 more anchors for the hidden one than everyone else wins for the public one rolls the log back for every node. At 20% of the wins an attempt succeeds about 0.006% of the time, at 30% about 0.3%, at 40% about 6%. Each attempt is a double-signature that every node records and publishes.</li>
 </ul>
-<p>The design leans on who the winners are expected to be: a few large Bitcoin pools with known names and a lasting interest in BLRD. If one party wins most blocks, it controls finality for new nodes, as a majority miner does on Bitcoin.</p>
+<p>The design leans on who the winners are expected to be: a few large Bitcoin pools with known names and a lasting interest in BLRD. If one party wins most blocks, it controls finality, as a majority miner does on Bitcoin.</p>
 <h2>Accounts</h2>
 <p>An account is a public key. Two kinds are accepted: a secp256k1 key, which is also a Bitcoin address and is what nodes use, and a P-256 key held by a passkey, which is what people use. A passkey signs a transaction with an ordinary WebAuthn assertion whose challenge is the hash of the transaction; the node checks the assertion and the challenge. The key never leaves the device's secure hardware, it syncs through the platform's passkey store, and there is no secret to write down. Registration is not a transaction: an account exists the first time it is paid.</p>
 <p>Each account has a currency: the asset it holds its balance in and wants to be paid in. The default is dollars. SetCurrency changes it.</p>
@@ -517,9 +517,9 @@
 <td>Nodes ask peers for it, and finality resumes once the known branch leads by 6</td>
 </tr>
 <tr>
-<td>Hidden branch shown to new nodes</td>
-<td>A new node follows the wrong log for a while</td>
-<td>It needs a leader that signed twice and 6 more anchors than the public branch; nodes already running keep what is final</td>
+<td>Hidden branch that wins 6 more anchors</td>
+<td>Every node rolls back to it, final entries included</td>
+<td>It needs a leader that signed twice and a run of wins: about 0.3% per attempt for a pool with 30% of them; the double-signature is published</td>
 </tr>
 <tr>
 <td>Leader starts without a handoff that exists</td>
@@ -617,7 +617,7 @@
 <tr>
 <td>Anchor lead</td>
 <td>6 winning anchors</td>
-<td>What a later branch needs to displace one anchored first, and what finality needs while an anchor is unknown</td>
+<td>What a later branch needs to displace one anchored first, final or not, and what finality needs while an anchor is unknown</td>
 </tr>
 <tr>
 <td>Late handoff limit</td>

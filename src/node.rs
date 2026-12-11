@@ -348,7 +348,7 @@ impl Node {
             tracing::info!(seq = now, "final");
             let _ = self.event_tx.send(json!({"event": "Final", "seq": now}).to_string());
         } else if now < was {
-            tracing::warn!(was, now, "bitcoin reorg took back finality");
+            tracing::warn!(was, now, "bitcoin took back finality: a reorg, or a branch that now leads in anchors");
         }
         Ok(now)
     }
@@ -392,9 +392,6 @@ impl Node {
             if o.leader == t.leader && o.height == t.height && self.check(base.pos, std::slice::from_ref(o)).await.is_ok() {
                 tracing::warn!(leader = hex::encode(o.leader), height = o.height, seq = o.seq, "leader signed two entries in the same place");
                 sqlx::query("insert into equivocations (prev, leader, height, a, b, seen) values ($1,$2,$3,$4,$5,$6) on conflict do nothing").bind(o.prev.to_vec()).bind(o.leader.to_vec()).bind(o.height as i32).bind(&o.bytes).bind(&t.bytes).bind(now_ms() as i64).execute(&self.db).await?;
-            }
-            if fork < self.refresh_final().await? {
-                bail!("branch at seq {} conflicts with final entries", fork + 1);
             }
             if !consensus::prefer_theirs(&self.branch(&ours).await?, &self.branch(&entries).await?, leads) {
                 return Ok(false);

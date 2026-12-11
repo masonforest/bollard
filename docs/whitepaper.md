@@ -133,16 +133,17 @@ A winning anchor makes everything up to the entry it names final, provided the n
 
 A winning anchor that names something the node has never seen may point at a hidden version of the log. The node asks its peers for it. Until it turns up, nothing new becomes final unless the node's own branch has 6 more winning anchors than the unknown ones.
 
-A running node never undoes a final entry, with one exception: Bitcoin itself reorganizes.
+Final does not mean a node remembers it. Every node reaches the same verdict from the same Bitcoin blocks, so a node that joins late agrees with one that watched it happen. Undoing a final entry takes Bitcoin itself: a reorg, or another branch earning 6 more winning anchors (below).
 
 ### Fork choice
 
-Two valid versions of the log can exist only if a leader signed twice in the same place, or if a leader started without a handoff that did exist. A node settles it in this order:
+Bitcoin decides. Two valid versions of the log can exist only if a leader signed twice in the same place, or if a leader started without a handoff that did exist. A node settles it in this order:
 
-1. Final entries stay.
-2. The branch anchored first wins, unless the other has at least 6 more winning anchors.
-3. If neither is anchored, a branch containing a handoff beats one that claims the handoff never came. This stops applying once 6 epochs have closed after the claim, so an old handoff cannot be produced later to undo them.
-4. Otherwise, the branch the current leader is on.
+1. The branch anchored first in a winning entry wins, unless the other has at least 6 more winning anchors. This holds even against entries the node already counted as final: no node keeps a branch Bitcoin no longer favors.
+2. If neither is anchored, a branch containing a handoff beats one that claims the handoff never came. This stops applying once 6 epochs have closed after the claim, so an old handoff cannot be produced later to undo them.
+3. Otherwise, the branch the current leader is on.
+
+Rules 2 and 3 only ever settle the newest block or two, which no winning entry has anchored yet.
 
 Validity comes before all of this: a branch with an invalid entry is cut at that entry, whoever anchored it. Branches carry their own proof, so a node can offer one to any other node, and a leader that missed a handoff is shown it and rebuilds on top. When a node sees that a leader signed twice in the same place it keeps both entries and publishes them. The protocol does not punish it; a large pool has its name to lose.
 
@@ -160,14 +161,14 @@ Orphaned user transactions are submitted again by the nodes that held them; nonc
 
 ### What it takes to undo a final epoch
 
-Either a reorg of at least three blocks that replaces block N itself, or a reorg of the block that anchored it together with a second version signed by leader N. For large amounts wait for 6 blocks on top of the anchor, as on Bitcoin.
+One of three things: a Bitcoin reorg of at least three blocks that replaces block N itself; a reorg of the block that anchored it together with a second version signed by leader N; or a second version signed by leader N that then wins 6 more anchors than the public one. For large amounts wait for 6 blocks on top of the anchor, as on Bitcoin.
 
 Two costs remain. They are the price of having no votes and no stake.
 
 - A winner can anchor junk. Nodes cannot tell it from a hidden branch, so finality pauses until the honest branch leads by 6, about an hour if every block has a winner that anchors it and longer otherwise. Trading continues meanwhile.
-- A node that was not online to see the history judges by anchors alone. A pool that signs two versions and gets 6 anchors ahead with the hidden one can mislead new nodes for a while. At 20% of the wins an attempt succeeds about 0.006% of the time, at 30% about 0.3%, at 40% about 6%. Nodes already running are not affected.
+- A pool that signs two versions of its epoch, keeps one hidden, and then wins 6 more anchors for the hidden one than everyone else wins for the public one rolls the log back for every node. At 20% of the wins an attempt succeeds about 0.006% of the time, at 30% about 0.3%, at 40% about 6%. Each attempt is a double-signature that every node records and publishes.
 
-The design leans on who the winners are expected to be: a few large Bitcoin pools with known names and a lasting interest in BLRD. If one party wins most blocks, it controls finality for new nodes, as a majority miner does on Bitcoin.
+The design leans on who the winners are expected to be: a few large Bitcoin pools with known names and a lasting interest in BLRD. If one party wins most blocks, it controls finality, as a majority miner does on Bitcoin.
 
 ## Accounts
 
@@ -352,7 +353,7 @@ A leader can censor for its block, leave without handing off, or sign two versio
 | Leader censors transactions | Delay of one epoch | Accepted, as with a Bitcoin miner. Deadlines have 3 blocks of grace, enough to outlast one leader that censors and then withholds its handoff |
 | Leader asserts a false LegIncluded | A bond could be released or slashed wrongly | Every follower verifies against its own chain node; the log is invalid from that entry on, and the next honest winner allowed to start builds on the last valid one |
 | Winner anchors junk or a hidden branch | Finality pauses; trading does not | Nodes ask peers for it, and finality resumes once the known branch leads by 6 |
-| Hidden branch shown to new nodes | A new node follows the wrong log for a while | It needs a leader that signed twice and 6 more anchors than the public branch; nodes already running keep what is final |
+| Hidden branch that wins 6 more anchors | Every node rolls back to it, final entries included | It needs a leader that signed twice and a run of wins: about 0.3% per attempt for a pool with 30% of them; the double-signature is published |
 | Leader starts without a handoff that exists | One epoch is in doubt | Any node can show the handoff; the branch that has it wins |
 | Miner elects itself | One epoch of leadership per block mined | Intended; that is the opt-in path for miners |
 | Sybil entries | None | Weight is the fee; splitting a fee across entries changes nothing |
@@ -376,7 +377,7 @@ Starting values for v1; all fixed per software version.
 | Epoch | 1 Bitcoin block | Bitcoin is the only clock |
 | Entry payload | 75 bytes, magic `BLRD`, version 1 | Under the 80-byte OP\_RETURN default of older Bitcoin Core versions |
 | Entry weight | fee in satoshis | Pays miners, no burn address |
-| Anchor lead | 6 winning anchors | What a later branch needs to displace one anchored first, and what finality needs while an anchor is unknown |
+| Anchor lead | 6 winning anchors | What a later branch needs to displace one anchored first, final or not, and what finality needs while an anchor is unknown |
 | Late handoff limit | 6 closed epochs | After that a start without a handoff stands |
 | Claim window | 3 minutes of leader time, from the claim or the start of the current epoch | Enough to broadcast a deposit payment; a dead claim costs the maker little |
 | Deep (stake release) | per chain, set by its adapter, at or beyond the chain's own finality (3 confirmations on Bitcoin) | Gates only the return of reserved stake on exercise; nobody else waits for it |
